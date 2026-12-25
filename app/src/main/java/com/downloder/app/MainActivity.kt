@@ -1,6 +1,7 @@
 package com.downloder.app
 
 import android.os.Bundle
+import android.util.Patterns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -25,6 +26,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -33,22 +35,27 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private val Background = Color(0xFF0D0E13)
 private val SurfaceDark = Color(0xFF191A23)
@@ -60,6 +67,8 @@ private val NavBg = Color(0xFF15161D)
 private val NavBorder = Color(0xFF292A34)
 private val AccentCardBg = Color(0xFF1C1729)
 private val AccentText = Color(0xFFC6AAFF)
+private val ErrorColor = Color(0xFFFF6B8B)
+private val ErrorBg = Color(0xFF2B1620)
 
 enum class AppDestination(val icon: String, val label: String) {
     HOME("⌂", "Home"),
@@ -68,9 +77,22 @@ enum class AppDestination(val icon: String, val label: String) {
     SETTINGS("⚙", "Ajustes")
 }
 
+enum class PlatformType(val icon: String, val displayName: String) {
+    INSTAGRAM("◎", "Instagram"),
+    TIKTOK("♪", "TikTok"),
+    PINTEREST("P", "Pinterest"),
+    UNKNOWN("?", "Não reconhecida")
+}
+
+enum class FeedbackTone {
+    INFO,
+    SUCCESS,
+    ERROR
+}
+
 data class AnalyzedLinkItem(
     val url: String,
-    val platform: String
+    val platform: PlatformType
 )
 
 data class DownloadedVideoItem(
@@ -102,9 +124,14 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun DownloderApp() {
+    val coroutineScope = rememberCoroutineScope()
+    val clipboardManager = LocalClipboardManager.current
+
     var link by remember { mutableStateOf("") }
     var currentDestination by remember { mutableStateOf(AppDestination.HOME) }
-    var message by remember { mutableStateOf("") }
+    var feedbackMessage by remember { mutableStateOf("") }
+    var feedbackTone by remember { mutableStateOf(FeedbackTone.INFO) }
+    var isAnalyzing by remember { mutableStateOf(false) }
 
     val historyItems = remember { mutableStateListOf<AnalyzedLinkItem>() }
     val downloadedItems = remember { mutableStateListOf<DownloadedVideoItem>() }
@@ -125,27 +152,63 @@ fun DownloderApp() {
             when (currentDestination) {
                 AppDestination.HOME -> HomeScreen(
                     link = link,
-                    message = message,
+                    feedbackMessage = feedbackMessage,
+                    feedbackTone = feedbackTone,
+                    isAnalyzing = isAnalyzing,
                     onLinkChange = {
                         link = it
-                        message = ""
+                        feedbackMessage = ""
+                    },
+                    onPasteClick = {
+                        val pasted = clipboardManager.getText()?.text?.trim().orEmpty()
+                        if (pasted.isBlank()) {
+                            feedbackTone = FeedbackTone.ERROR
+                            feedbackMessage = "A área de transferência está vazia."
+                        } else {
+                            link = pasted
+                            feedbackTone = FeedbackTone.INFO
+                            feedbackMessage = "Link colado da área de transferência."
+                        }
                     },
                     onAnalyzeClick = {
+                        if (isAnalyzing) return@HomeScreen
                         val trimmed = link.trim()
                         if (trimmed.isBlank()) {
-                            message = "Cole um link primeiro."
-                        } else {
+                            feedbackTone = FeedbackTone.ERROR
+                            feedbackMessage = "Cole um link antes de analisar."
+                            return@HomeScreen
+                        }
+                        if (!isValidHttpUrl(trimmed)) {
+                            feedbackTone = FeedbackTone.ERROR
+                            feedbackMessage = "Link inválido. Use uma URL completa começando com http:// ou https://."
+                            return@HomeScreen
+                        }
+                        val detected = detectPlatform(trimmed)
+                        if (detected == PlatformType.UNKNOWN) {
+                            feedbackTone = FeedbackTone.ERROR
+                            feedbackMessage = "Plataforma não reconhecida. Suportamos apenas Instagram, TikTok e Pinterest."
+                            return@HomeScreen
+                        }
+
+                        isAnalyzing = true
+                        feedbackTone = FeedbackTone.INFO
+                        feedbackMessage = "Identificando ${detected.displayName} e validando link..."
+
+                        coroutineScope.launch {
+                            delay(850L)
                             if (saveHistory) {
                                 historyItems.removeAll { it.url == trimmed }
                                 historyItems.add(
                                     0,
                                     AnalyzedLinkItem(
                                         url = trimmed,
-                                        platform = detectPlatform(trimmed)
+                                        platform = detected
                                     )
                                 )
                             }
-                            message = "Link recebido! A análise será adicionada em uma próxima etapa."
+                            isAnalyzing = false
+                            feedbackTone = FeedbackTone.SUCCESS
+                            feedbackMessage = "${detected.displayName} identificado. Pré-análise concluída (download real em etapa futura)."
                         }
                     },
                     modifier = Modifier.weight(1f)
@@ -161,7 +224,7 @@ fun DownloderApp() {
                     items = historyItems,
                     onUseLink = { selectedUrl ->
                         link = selectedUrl
-                        message = ""
+                        feedbackMessage = ""
                         currentDestination = AppDestination.HOME
                     },
                     onClearHistory = { historyItems.clear() },
@@ -225,11 +288,19 @@ private fun AppTopHeader() {
 @Composable
 private fun HomeScreen(
     link: String,
-    message: String,
+    feedbackMessage: String,
+    feedbackTone: FeedbackTone,
+    isAnalyzing: Boolean,
     onLinkChange: (String) -> Unit,
+    onPasteClick: () -> Unit,
     onAnalyzeClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val trimmed = link.trim()
+    val hasText = trimmed.isNotEmpty()
+    val isValidUrl = hasText && isValidHttpUrl(trimmed)
+    val detectedPlatform = if (hasText) detectPlatform(trimmed) else null
+
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -268,51 +339,122 @@ private fun HomeScreen(
                 .border(1.dp, BorderDark, RoundedCornerShape(20.dp))
                 .padding(18.dp)
         ) {
-            Text(
-                "LINK DO VÍDEO",
-                color = Muted,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.5.sp
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "LINK DO VÍDEO",
+                    color = Muted,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.5.sp
+                )
+                Spacer(Modifier.weight(1f))
+                if (detectedPlatform != null) {
+                    val badgeColor = when {
+                        !isValidUrl -> ErrorColor
+                        detectedPlatform == PlatformType.UNKNOWN -> ErrorColor
+                        else -> AccentText
+                    }
+                    val badgeBg = when {
+                        !isValidUrl || detectedPlatform == PlatformType.UNKNOWN -> ErrorBg
+                        else -> AccentCardBg
+                    }
+                    val badgeText = when {
+                        !isValidUrl -> "!  URL inválida"
+                        else -> "${detectedPlatform.icon}  ${detectedPlatform.displayName}"
+                    }
+                    Text(
+                        text = badgeText,
+                        color = badgeColor,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .background(badgeBg, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                    )
+                }
+            }
             Spacer(Modifier.height(14.dp))
             OutlinedTextField(
                 value = link,
                 onValueChange = onLinkChange,
+                enabled = !isAnalyzing,
                 modifier = Modifier.fillMaxWidth(),
                 placeholder = { Text("Cole seu link aqui...", color = Muted) },
+                trailingIcon = {
+                    TextButton(
+                        onClick = onPasteClick,
+                        enabled = !isAnalyzing,
+                        modifier = Modifier.padding(end = 4.dp)
+                    ) {
+                        Text(
+                            "Colar",
+                            color = Purple,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                 shape = RoundedCornerShape(12.dp),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = White,
                     unfocusedTextColor = White,
+                    disabledTextColor = Muted,
                     focusedBorderColor = Purple,
                     unfocusedBorderColor = Color(0xFF363743),
                     cursorColor = Purple,
                     focusedContainerColor = Background,
-                    unfocusedContainerColor = Background
+                    unfocusedContainerColor = Background,
+                    disabledContainerColor = Background
                 )
             )
             Spacer(Modifier.height(14.dp))
             Button(
                 onClick = onAnalyzeClick,
+                enabled = !isAnalyzing,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(54.dp),
                 shape = RoundedCornerShape(13.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = Purple)
-            ) {
-                Text(
-                    "Analisar vídeo   →",
-                    color = White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Purple,
+                    disabledContainerColor = Color(0xFF4A3775)
                 )
+            ) {
+                if (isAnalyzing) {
+                    CircularProgressIndicator(
+                        color = White,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        "Analisando...",
+                        color = White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                } else {
+                    Text(
+                        "Analisar vídeo   →",
+                        color = White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
-            if (message.isNotEmpty()) {
+            if (feedbackMessage.isNotEmpty()) {
                 Spacer(Modifier.height(12.dp))
-                Text(message, color = Purple, fontSize = 12.sp)
+                val textColor = when (feedbackTone) {
+                    FeedbackTone.ERROR -> ErrorColor
+                    FeedbackTone.SUCCESS -> AccentText
+                    FeedbackTone.INFO -> Purple
+                }
+                Text(feedbackMessage, color = textColor, fontSize = 12.sp, lineHeight = 17.sp)
             }
         }
 
@@ -323,9 +465,24 @@ private fun HomeScreen(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(9.dp)
         ) {
-            PlatformCard("◎", "Instagram", Modifier.weight(1f))
-            PlatformCard("♪", "TikTok", Modifier.weight(1f))
-            PlatformCard("P", "Pinterest", Modifier.weight(1f))
+            PlatformCard(
+                icon = PlatformType.INSTAGRAM.icon,
+                name = PlatformType.INSTAGRAM.displayName,
+                highlighted = detectedPlatform == PlatformType.INSTAGRAM && isValidUrl,
+                modifier = Modifier.weight(1f)
+            )
+            PlatformCard(
+                icon = PlatformType.TIKTOK.icon,
+                name = PlatformType.TIKTOK.displayName,
+                highlighted = detectedPlatform == PlatformType.TIKTOK && isValidUrl,
+                modifier = Modifier.weight(1f)
+            )
+            PlatformCard(
+                icon = PlatformType.PINTEREST.icon,
+                name = PlatformType.PINTEREST.displayName,
+                highlighted = detectedPlatform == PlatformType.PINTEREST && isValidUrl,
+                modifier = Modifier.weight(1f)
+            )
         }
         Spacer(Modifier.height(25.dp))
         Column(
@@ -496,7 +653,7 @@ private fun HistoryScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                entry.platform.uppercase(),
+                                "${entry.platform.icon}  ${entry.platform.displayName.uppercase()}",
                                 color = Purple,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
@@ -750,15 +907,29 @@ private fun BottomNavigationBar(
 }
 
 @Composable
-private fun PlatformCard(icon: String, name: String, modifier: Modifier = Modifier) {
+private fun PlatformCard(
+    icon: String,
+    name: String,
+    highlighted: Boolean = false,
+    modifier: Modifier = Modifier
+) {
     Column(
         modifier = modifier
-            .background(SurfaceDark, RoundedCornerShape(15.dp))
-            .border(1.dp, BorderDark, RoundedCornerShape(15.dp))
+            .background(if (highlighted) AccentCardBg else SurfaceDark, RoundedCornerShape(15.dp))
+            .border(
+                1.dp,
+                if (highlighted) Purple else BorderDark,
+                RoundedCornerShape(15.dp)
+            )
             .padding(vertical = 17.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text(icon, color = Purple, fontSize = 27.sp, fontWeight = FontWeight.Bold)
+        Text(
+            icon,
+            color = if (highlighted) AccentText else Purple,
+            fontSize = 27.sp,
+            fontWeight = FontWeight.Bold
+        )
         Spacer(Modifier.height(8.dp))
         Text(name, color = White, fontSize = 10.sp, textAlign = TextAlign.Center)
     }
@@ -778,12 +949,18 @@ private fun NavItem(icon: String, label: String, selected: String, onClick: (Str
     }
 }
 
-private fun detectPlatform(url: String): String {
+private fun isValidHttpUrl(value: String): Boolean {
+    val lower = value.lowercase()
+    if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+    return Patterns.WEB_URL.matcher(value).matches()
+}
+
+private fun detectPlatform(url: String): PlatformType {
     val normalized = url.lowercase()
     return when {
-        "instagram.com" in normalized -> "Instagram"
-        "tiktok.com" in normalized || "vm.tiktok.com" in normalized -> "TikTok"
-        "pinterest.com" in normalized || "pin.it" in normalized -> "Pinterest"
-        else -> "Link"
+        "instagram.com" in normalized -> PlatformType.INSTAGRAM
+        "tiktok.com" in normalized || "vm.tiktok.com" in normalized -> PlatformType.TIKTOK
+        "pinterest.com" in normalized || "pin.it" in normalized -> PlatformType.PINTEREST
+        else -> PlatformType.UNKNOWN
     }
 }
